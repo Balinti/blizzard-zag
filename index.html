@@ -1,0 +1,763 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Blizzard Zag - Free HTML5 Game</title>
+  <meta name="description" content="Play Blizzard Zag - Dodge avalanche walls by tapping to shift your sled along a winding ice corridor that reverses your controls.">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <meta property="og:title" content="Blizzard Zag - Free HTML5 Game">
+  <meta property="og:description" content="Surf the avalanche face. Dodge debris. Chain near-misses for POWDER BURST. How far can you ride?">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://balinti.github.io/blizzard-zag/">
+  <meta property="og:image" content="https://balinti.github.io/blizzard-zag/preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Blizzard Zag - Free HTML5 Game">
+  <meta name="twitter:description" content="Surf the avalanche face. Dodge debris. Chain near-misses for POWDER BURST.">
+  <meta name="theme-color" content="#06101e">
+  <script async src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-4099346100621490" crossorigin="anonymous"></script>
+  <style>
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; overflow: hidden; background: #06101e; }
+    body { display: flex; justify-content: center; align-items: center; }
+    #gc {
+      position: relative;
+      width: 420px;
+      height: 750px;
+      max-width: 100vw;
+      max-height: 100vh;
+    }
+    canvas { display: block; width: 100%; height: 100%; cursor: pointer; touch-action: none; }
+  </style>
+</head>
+<body>
+<div id="gc"><canvas id="c"></canvas></div>
+<script>
+// ── ROUNDRECT POLYFILL ──────────────────────────────────────────────────────
+if (!CanvasRenderingContext2D.prototype.roundRect) {
+  CanvasRenderingContext2D.prototype.roundRect = function(x, y, w, h, r) {
+    r = Math.min(r, Math.min(w, h) / 2);
+    this.moveTo(x + r, y);
+    this.arcTo(x + w, y,     x + w, y + h, r);
+    this.arcTo(x + w, y + h, x,     y + h, r);
+    this.arcTo(x,     y + h, x,     y,     r);
+    this.arcTo(x,     y,     x + w, y,     r);
+    this.closePath();
+  };
+}
+
+// ── CANVAS SETUP ────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const gc     = document.getElementById('gc');
+
+let W = 420, H = 750, DPR = 1;
+function resize() {
+  const r = gc.getBoundingClientRect();
+  W = r.width; H = r.height;
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width  = W * DPR;
+  canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── GAME STATE ──────────────────────────────────────────────────────────────
+let state = 'start'; // 'start' | 'playing' | 'gameover'
+let score = 0;
+let best  = +localStorage.getItem('bzBest') || 0;
+let frame = 0;
+let hue   = 210;
+let shake = 0;
+let diff  = 1;
+
+// ── ZONES ───────────────────────────────────────────────────────────────────
+function getZone(y) {
+  const r = y / H;
+  if (r < 0.25) return 'CREST';
+  if (r < 0.75) return 'FACE';
+  return 'BASE';
+}
+const ZMULT = { CREST: 3, FACE: 1, BASE: 0.5 };
+const ZCOL  = { CREST: '#FFD700', FACE: '#87CEEB', BASE: '#FF6B6B' };
+
+// ── PLAYER ──────────────────────────────────────────────────────────────────
+let P = {};
+function resetPlayer() {
+  P = {
+    x: W * 0.22, y: H * 0.5,
+    w: 38, h: 16,
+    vy: 0, tilt: 0,
+    trail: [],
+    baseLinger: 0,
+    powderCharge: 0,
+    powderActive: false,
+    powderTimer: 0,
+    holdFrames: 0,
+  };
+}
+
+// ── DEBRIS SHAPES ───────────────────────────────────────────────────────────
+// d.x = left edge, d.y = center y
+const STYPES = {
+  rock:    { w: 28, h: 22 },
+  ice:     { w: 30, h: 16 },
+  tree:    { w: 14, h: 38 },
+  boulder: { w: 46, h: 40 },
+};
+const SKEYS = Object.keys(STYPES);
+
+function makeVerts(shape, w, h) {
+  if (shape === 'rock')
+    return [[-0.45,0.1],[-0.18,-0.48],[0.28,-0.44],[0.5,0.1],[0.12,0.48]]
+           .map(([x,y]) => [x*w, y*h]);
+  if (shape === 'ice')
+    return [[0,-0.5],[0.5,0],[0,0.5],[-0.5,0]].map(([x,y]) => [x*w, y*h]);
+  if (shape === 'tree')
+    return [[0,-0.5],[0.5,0.5],[-0.5,0.5]].map(([x,y]) => [x*w, y*h]);
+  // boulder hexagon
+  return Array.from({length:6}, (_,i) => {
+    const a = i/6 * Math.PI*2 + 0.3;
+    return [Math.cos(a)*w*0.5, Math.sin(a)*h*0.5];
+  });
+}
+
+let debris = [];
+let spawnTimer = 0, spawnRate = 90;
+
+function spawnDebris() {
+  const key = SKEYS[Math.floor(Math.random() * SKEYS.length)];
+  const sh  = STYPES[key];
+  const r   = Math.random();
+  let y;
+  if (r < 0.24)       y = sh.h/2 + Math.random() * H*0.22;
+  else if (r < 0.82)  y = H*0.27 + Math.random() * H*0.46;
+  else                y = H*0.76 + Math.random() * H*0.18;
+
+  const speed = (1.8 + Math.random() * 2.4) * diff;
+  debris.push({
+    x: W + 4,          // left edge starts off-screen right
+    y,
+    w: sh.w, h: sh.h,
+    shape: key,
+    speed,
+    rot:    Math.random() * Math.PI * 2,
+    rotSpd: (Math.random() - 0.5) * 0.065,
+    verts:  makeVerts(key, sh.w, sh.h),
+    nearChecked: false,
+  });
+}
+
+// ── PARTICLES ───────────────────────────────────────────────────────────────
+let particles = [];
+function addParticles(x, y, n, col, spd, life, rMin=2, rMax=5) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const s = spd * (0.4 + Math.random() * 0.8);
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s, life, maxLife: life,
+                     r: rMin + Math.random()*(rMax-rMin), col });
+  }
+}
+
+// ── FLOATING TEXT ────────────────────────────────────────────────────────────
+let floats = [];
+function addFloat(x, y, text, col) {
+  floats.push({ x, y, text, col, life: 55, max: 55 });
+}
+
+// ── BACKGROUND SNOW ──────────────────────────────────────────────────────────
+let snow = [];
+function initSnow() {
+  snow = Array.from({length: 72}, () => ({
+    x:     Math.random() * W,
+    y:     Math.random() * H,
+    len:   8 + Math.random() * 28,
+    spd:   1.1 + Math.random() * 2.8,
+    a:     0.07 + Math.random() * 0.28,
+    layer: Math.floor(Math.random() * 3),
+  }));
+}
+function updateSnow() {
+  for (const s of snow) {
+    s.x -= s.spd * (s.layer + 1) * 0.65;
+    if (s.x + s.len < 0) { s.x = W + s.len; s.y = Math.random() * H; }
+  }
+}
+
+// ── COLLISION ────────────────────────────────────────────────────────────────
+function hitTest(d) {
+  if (P.powderActive) return false;
+  const shrink = 5;
+  const px1 = P.x - P.w/2 + shrink, px2 = P.x + P.w/2 - shrink;
+  const py1 = P.y - P.h/2 + shrink, py2 = P.y + P.h/2 - shrink;
+  const dx1 = d.x + shrink,         dx2 = d.x + d.w - shrink;
+  const dy1 = d.y - d.h/2 + shrink, dy2 = d.y + d.h/2 - shrink;
+  return px1 < dx2 && px2 > dx1 && py1 < dy2 && py2 > dy1;
+}
+
+// ── GAME OVER ────────────────────────────────────────────────────────────────
+function die() {
+  if (state !== 'playing') return;
+  state = 'gameover';
+  shake = 14;
+  addParticles(P.x, P.y, 38, '#ffffff', 7, 55, 3, 8);
+  addParticles(P.x, P.y, 20, `hsl(${hue+40},80%,80%)`, 5, 40, 2, 5);
+  const s = Math.floor(score);
+  if (s > best) { best = s; localStorage.setItem('bzBest', best); }
+}
+
+// ── INIT GAME ────────────────────────────────────────────────────────────────
+function initGame() {
+  score = 0; frame = 0; diff = 1;
+  debris = []; particles = []; floats = [];
+  spawnTimer = 0; spawnRate = 90;
+  hue = 210; shake = 0;
+  resetPlayer();
+  initSnow();
+}
+
+// ── INPUT ────────────────────────────────────────────────────────────────────
+let held = false;
+function onDown() {
+  held = true;
+  if (state === 'start')    { state = 'playing'; initGame(); return; }
+  if (state === 'gameover') { state = 'playing'; initGame(); return; }
+}
+function onUp() { held = false; }
+
+canvas.addEventListener('pointerdown', e => { e.preventDefault(); onDown(); });
+canvas.addEventListener('pointerup',   e => { e.preventDefault(); onUp(); });
+canvas.addEventListener('pointercancel', onUp);
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); onDown(); }
+});
+window.addEventListener('keyup', e => {
+  if (e.code === 'Space' || e.code === 'Enter') onUp();
+});
+
+// ── UPDATE ───────────────────────────────────────────────────────────────────
+function update() {
+  frame++;
+  hue = 200 + Math.sin(frame * 0.008) * 25;
+  updateSnow();
+
+  if (state !== 'playing') return;
+
+  diff      = 1 + frame / 2400;
+  spawnRate = Math.max(20, 90 - frame / 52);
+
+  // ── Player physics
+  const GRAV = 0.27, LIFT = -0.44, VMAX_UP = -5.6, VMAX_DN = 7.0;
+
+  if (held) {
+    P.vy += LIFT;
+    P.holdFrames++;
+    // Powder Burst: hold 28 frames while fully charged
+    if (P.powderCharge >= 5 && P.holdFrames >= 28 && !P.powderActive) {
+      P.powderActive = true;
+      P.powderTimer  = 100;
+      P.powderCharge = 0;
+      P.holdFrames   = 0;
+      addParticles(P.x, P.y, 55, '#ffffff',  9, 55, 3, 10);
+      addParticles(P.x, P.y, 28, '#aaddff',  5, 42, 2,  6);
+      addFloat(P.x, P.y - 50, 'POWDER BURST!', '#ffffff');
+      shake = Math.max(shake, 5);
+    }
+  } else {
+    P.holdFrames = 0;
+    P.vy += GRAV;
+  }
+  P.vy = Math.max(VMAX_UP, Math.min(VMAX_DN, P.vy));
+  P.y += P.vy;
+  P.tilt = P.vy * 0.07;
+
+  if (P.powderActive) { P.powderTimer--; if (P.powderTimer <= 0) P.powderActive = false; }
+
+  // Ceiling bounce
+  if (P.y < 5) { P.y = 5; P.vy = Math.abs(P.vy) * 0.3; }
+
+  // BASE linger death
+  const z = getZone(P.y);
+  if (z === 'BASE') {
+    P.baseLinger++;
+    if (P.baseLinger >= 120) { die(); return; }
+  } else {
+    P.baseLinger = 0;
+  }
+
+  // Fall off bottom = death
+  if (P.y > H + 20) { die(); return; }
+
+  // Score per frame (zone-gated)
+  score += ZMULT[z] * diff * 0.12;
+
+  // Trail
+  P.trail.unshift({ x: P.x, y: P.y });
+  if (P.trail.length > 14) P.trail.pop();
+
+  // ── Debris spawn
+  spawnTimer++;
+  if (spawnTimer >= spawnRate) {
+    spawnTimer = 0;
+    spawnDebris();
+    if (diff > 1.45 && Math.random() < 0.28) spawnDebris();
+    if (diff > 2.00 && Math.random() < 0.20) spawnDebris();
+  }
+
+  // ── Debris update + near-miss
+  const NEAR_MISS_GAP = 14;
+  for (let i = debris.length - 1; i >= 0; i--) {
+    const d = debris[i];
+    const prevCX = d.x + d.w / 2;
+    d.x  -= d.speed;
+    d.rot += d.rotSpd;
+    const newCX = d.x + d.w / 2;
+
+    // Near-miss: debris center crossed player.x this frame
+    if (!d.nearChecked && prevCX >= P.x && newCX < P.x) {
+      d.nearChecked = true;
+      const vDist  = Math.abs(P.y - d.y);
+      const hitDist = P.h/2 + d.h/2;
+      if (vDist >= hitDist && vDist < hitDist + NEAR_MISS_GAP) {
+        P.powderCharge = Math.min(5, P.powderCharge + 1);
+        const bonus = Math.round(75 * ZMULT[z]);
+        score += bonus;
+        addFloat(P.x + 22, P.y - 22, `EDGE! +${bonus}`, '#FFD700');
+        addParticles(P.x, P.y, 9, '#FFD700', 3.5, 28, 1, 3);
+        if (P.powderCharge >= 5)
+          addFloat(P.x, P.y - 55, 'POWDER READY! (HOLD)', '#87CEEB');
+      }
+    }
+
+    // Collision
+    if (hitTest(d)) {
+      if (P.powderActive) {
+        // Shred debris
+        score += Math.round(5 * ZMULT[z] * 12);
+        addParticles(d.x + d.w/2, d.y, 14, '#ffffff', 5, 32);
+        addFloat(d.x + d.w/2, d.y - 16, '×5!', '#87CEEB');
+        debris.splice(i, 1);
+        continue;
+      } else {
+        die(); return;
+      }
+    }
+
+    // Remove off-screen left
+    if (d.x + d.w < 0) debris.splice(i, 1);
+  }
+
+  // ── Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy;
+    p.vx *= 0.94; p.vy *= 0.94;
+    if (--p.life <= 0) particles.splice(i, 1);
+  }
+
+  // ── Floats
+  for (let i = floats.length - 1; i >= 0; i--) {
+    floats[i].y -= 1.2;
+    if (--floats[i].life <= 0) floats.splice(i, 1);
+  }
+
+  // ── Shake decay
+  if (shake > 0) { shake *= 0.82; if (shake < 0.3) shake = 0; }
+}
+
+// ── DRAW ─────────────────────────────────────────────────────────────────────
+function draw() {
+  const sx = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
+  const sy = shake > 0 ? (Math.random() - 0.5) * shake * 2 : 0;
+
+  ctx.save();
+  ctx.translate(sx, sy);
+
+  // Background
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0,   `hsl(${hue-10},70%,7%)`);
+  bg.addColorStop(0.5, `hsl(${hue},55%,11%)`);
+  bg.addColorStop(1,   `hsl(${hue+15},45%,17%)`);
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Zone tints
+  const cg = ctx.createLinearGradient(0, 0, 0, H*0.26);
+  cg.addColorStop(0, 'rgba(255,215,0,0.08)');
+  cg.addColorStop(1, 'rgba(255,215,0,0)');
+  ctx.fillStyle = cg; ctx.fillRect(0, 0, W, H*0.26);
+
+  const bg2 = ctx.createLinearGradient(0, H*0.74, 0, H);
+  bg2.addColorStop(0, 'rgba(255,80,80,0)');
+  bg2.addColorStop(1, 'rgba(255,80,80,0.13)');
+  ctx.fillStyle = bg2; ctx.fillRect(0, H*0.74, W, H*0.26);
+
+  // Zone dividers
+  ctx.setLineDash([6,10]); ctx.lineWidth = 1;
+  ctx.strokeStyle = 'rgba(255,255,255,0.1)';
+  ctx.beginPath(); ctx.moveTo(0, H*0.25); ctx.lineTo(W, H*0.25); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(0, H*0.75); ctx.lineTo(W, H*0.75); ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Zone labels
+  ctx.textAlign = 'right'; ctx.font = '9px Arial';
+  ctx.fillStyle = 'rgba(255,215,0,0.32)';  ctx.fillText('CREST ×3', W-6, 18);
+  ctx.fillStyle = 'rgba(135,206,235,0.22)'; ctx.fillText('FACE ×1',  W-6, H*0.5+4);
+  ctx.fillStyle = 'rgba(255,107,107,0.32)'; ctx.fillText('BASE ×½',  W-6, H-8);
+
+  // Snow — back layers
+  for (const s of snow) {
+    if (s.layer === 2) continue;
+    ctx.save();
+    ctx.globalAlpha = s.a * 0.6;
+    ctx.strokeStyle = '#c8e0ff';
+    ctx.lineWidth = s.layer === 0 ? 0.7 : 1;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + s.len, s.y); ctx.stroke();
+    ctx.restore();
+  }
+
+  if (state === 'start') {
+    drawStart();
+  } else {
+    drawPlaying();
+    if (state === 'gameover') drawGameOver();
+  }
+
+  // Snow — front layer
+  for (const s of snow) {
+    if (s.layer !== 2) continue;
+    ctx.save();
+    ctx.globalAlpha = s.a;
+    ctx.strokeStyle = '#e4f2ff';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(s.x, s.y); ctx.lineTo(s.x + s.len, s.y); ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+// ── DRAW PLAYING ─────────────────────────────────────────────────────────────
+function drawPlaying() {
+  // Particles
+  for (const p of particles) {
+    const a = p.life / p.maxLife;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = p.col;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * (0.4 + a*0.6), 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Debris
+  for (const d of debris) {
+    ctx.save();
+    ctx.translate(d.x + d.w/2, d.y);
+    ctx.rotate(d.rot);
+    drawShape(d);
+    ctx.restore();
+  }
+
+  // Player trail
+  for (let i = P.trail.length-1; i >= 0; i--) {
+    const t = P.trail[i];
+    const a = (1 - i/P.trail.length) * 0.35;
+    const r = (P.w/2) * (1 - i/P.trail.length) * 0.72;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = P.powderActive ? '#aaddff' : `hsl(${hue+35},75%,80%)`;
+    ctx.beginPath();
+    ctx.ellipse(t.x, t.y, r, r*0.44, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Player sled
+  ctx.save();
+  ctx.translate(P.x, P.y);
+  ctx.rotate(P.tilt);
+
+  if (P.powderActive) {
+    const pulse = 32 + Math.sin(frame * 0.4) * 8;
+    const g = ctx.createRadialGradient(0, 0, 0, 0, 0, pulse);
+    g.addColorStop(0,   'rgba(255,255,255,0.95)');
+    g.addColorStop(0.4, 'rgba(160,220,255,0.5)');
+    g.addColorStop(1,   'rgba(0,80,200,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(0, 0, pulse+8, 0, Math.PI*2); ctx.fill();
+  }
+
+  // Sled body
+  ctx.fillStyle = P.powderActive ? '#ffffff' : `hsl(${hue+30},65%,78%)`;
+  ctx.beginPath();
+  ctx.roundRect(-P.w/2, -P.h/2, P.w, P.h, 5);
+  ctx.fill();
+  ctx.strokeStyle = P.powderActive ? 'rgba(100,200,255,0.6)' : `hsl(${hue},60%,55%)`;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.roundRect(-P.w/2, -P.h/2, P.w, P.h, 5);
+  ctx.stroke();
+
+  // Runners
+  ctx.strokeStyle = P.powderActive ? '#88ccff' : `hsl(${hue+5},50%,52%)`;
+  ctx.lineWidth = 2.5; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-P.w/2, P.h/2-2); ctx.lineTo(P.w/2+5, P.h/2-2); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-P.w/2, P.h/2-7); ctx.lineTo(P.w/2+3, P.h/2-7); ctx.stroke();
+
+  // Rider
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.arc(4, -P.h/2-7, 7, 0, Math.PI*2); ctx.fill();
+  ctx.fillStyle = '#1a2a4a';
+  ctx.beginPath(); ctx.arc(4, -P.h/2-7, 5, 0, Math.PI*2); ctx.fill();
+  // Scarf
+  ctx.strokeStyle = '#ff3355'; ctx.lineWidth = 2; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(0, -P.h/2-4); ctx.lineTo(9, -P.h/2-1); ctx.stroke();
+
+  ctx.restore();
+
+  // Powder charge bar
+  if (P.powderCharge > 0 || P.powderActive) {
+    const bx = P.x-44, by = P.y + P.h/2 + 10, bw = 88, bh = 7;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 3); ctx.fill();
+
+    const fill = P.powderActive ? 1 : P.powderCharge/5;
+    const fc   = P.powderActive ? '#ffffff'
+               : P.powderCharge >= 5 ? `hsl(${hue+30},90%,85%)`
+               : `hsl(${hue+20},75%,70%)`;
+    ctx.fillStyle = fc;
+    ctx.beginPath(); ctx.roundRect(bx, by, bw*fill, bh, 3); ctx.fill();
+
+    ctx.font = 'bold 8px Arial'; ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(255,255,255,0.68)';
+    const lbl = P.powderActive ? '★ BURSTING ★'
+              : P.powderCharge >= 5 ? 'HOLD TO BLAST!'
+              : `POWDER ${P.powderCharge}/5`;
+    ctx.fillText(lbl, P.x, by + bh + 9);
+  }
+
+  // BASE linger warning
+  if (getZone(P.y) === 'BASE' && P.baseLinger > 40) {
+    const a = 0.12 + 0.18 * Math.sin(frame * 0.25);
+    ctx.fillStyle = `rgba(255,55,55,${a})`;
+    ctx.fillRect(0, H*0.75, W, H*0.25);
+    const secsLeft = Math.ceil((120 - P.baseLinger) / 60);
+    ctx.font = 'bold 13px Arial'; ctx.textAlign = 'center';
+    ctx.fillStyle = `rgba(255,120,120,${a*3.5})`;
+    ctx.fillText(`CLIMB UP! ${secsLeft}s`, W/2, H*0.87);
+  }
+
+  // Floats
+  for (const f of floats) {
+    const a = Math.min(1, f.life/20) * (f.life/f.max);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = 'bold 15px Arial'; ctx.textAlign = 'center';
+    ctx.shadowColor = f.col; ctx.shadowBlur = 10;
+    ctx.fillStyle = f.col;
+    ctx.fillText(f.text, f.x, f.y);
+    ctx.restore();
+  }
+
+  drawHUD();
+}
+
+// ── DRAW SHAPE ───────────────────────────────────────────────────────────────
+function drawShape(d) {
+  const v = d.verts;
+  ctx.beginPath();
+  ctx.moveTo(v[0][0], v[0][1]);
+  for (let i = 1; i < v.length; i++) ctx.lineTo(v[i][0], v[i][1]);
+  ctx.closePath();
+
+  if (d.shape === 'rock') {
+    ctx.fillStyle = '#7a6848'; ctx.fill();
+    ctx.strokeStyle = '#5a4028'; ctx.lineWidth = 1.5; ctx.stroke();
+    // Snow cap
+    ctx.save();
+    ctx.fillStyle = 'rgba(220,235,255,0.55)';
+    ctx.beginPath();
+    ctx.moveTo(v[1][0], v[1][1]);
+    ctx.lineTo(v[0][0], v[0][1]);
+    ctx.lineTo(v[4][0]*0.5, v[4][1]*0.1);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+
+  } else if (d.shape === 'ice') {
+    ctx.fillStyle = 'rgba(140,210,248,0.75)'; ctx.fill();
+    ctx.strokeStyle = 'rgba(210,242,255,0.9)'; ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.72)';
+    ctx.fillRect(-1.5, -1.5, 3, 3);
+
+  } else if (d.shape === 'tree') {
+    ctx.fillStyle = '#1e4a18'; ctx.fill();
+    ctx.save();
+    ctx.fillStyle = 'rgba(218,232,255,0.62)';
+    ctx.beginPath();
+    ctx.moveTo(v[0][0], v[0][1]);
+    ctx.lineTo(v[1][0]*0.38, v[1][1]*0.28);
+    ctx.lineTo(v[2][0]*0.38, v[2][1]*0.28);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+
+  } else {
+    // Boulder
+    ctx.fillStyle = '#575757'; ctx.fill();
+    ctx.strokeStyle = '#383838'; ctx.lineWidth = 2; ctx.stroke();
+    ctx.save();
+    ctx.fillStyle = 'rgba(218,232,255,0.38)';
+    ctx.beginPath();
+    ctx.arc(0, -d.h*0.22, d.w*0.26, Math.PI, Math.PI*2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+// ── HUD ──────────────────────────────────────────────────────────────────────
+function drawHUD() {
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // Score
+  ctx.font = 'bold 30px Arial';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = `hsl(${hue+30},80%,70%)`; ctx.shadowBlur = 14;
+  ctx.fillText(Math.floor(score), W/2, 42);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '11px Arial';
+  ctx.fillStyle = 'rgba(200,225,255,0.55)';
+  ctx.fillText(`BEST ${best}`, W/2, 60);
+
+  // Zone badge
+  const z  = getZone(P.y);
+  const zc = ZCOL[z];
+  ctx.textAlign = 'left';
+  ctx.font = 'bold 10px Arial';
+  ctx.fillStyle = zc;
+  ctx.shadowColor = zc; ctx.shadowBlur = 8;
+  ctx.fillText('● ' + z,          10, 24);
+  ctx.fillText('×' + ZMULT[z],    10, 38);
+  ctx.shadowBlur = 0;
+
+  ctx.restore();
+}
+
+// ── START SCREEN ─────────────────────────────────────────────────────────────
+function drawStart() {
+  const cx = W/2;
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  // Title
+  ctx.font = 'bold 58px Arial';
+  ctx.shadowColor = `hsl(${hue+30},90%,70%)`; ctx.shadowBlur = 35;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('BLIZZARD', cx, H*0.3 - 10);
+  ctx.fillStyle = `hsl(${hue+50},85%,82%)`;
+  ctx.fillText('ZAG', cx, H*0.3 + 54);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '13px Arial';
+  ctx.fillStyle = 'rgba(180,215,255,0.8)';
+  ctx.fillText('Surf the avalanche. Dodge the debris.', cx, H*0.3 + 88);
+
+  // Instruction card
+  const iy = H*0.525;
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  ctx.beginPath(); ctx.roundRect(cx-142, iy-18, 284, 145, 12); ctx.fill();
+
+  ctx.font = '12px Arial'; ctx.fillStyle = 'rgba(200,225,255,0.82)';
+  ctx.fillText('HOLD  →  climb to CREST  (×3 pts)', cx, iy+8);
+  ctx.fillText('RELEASE  →  slide to FACE / BASE', cx, iy+28);
+  ctx.fillText('Linger in BASE >2 s  =  wipeout', cx, iy+48);
+
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText('Near-miss 5 debris  →  POWDER BURST', cx, iy+70);
+
+  ctx.fillStyle = 'rgba(135,206,235,0.9)';
+  ctx.fillText('HOLD (28 frames) to detonate  →  BLAST!', cx, iy+90);
+
+  ctx.fillStyle = 'rgba(200,225,255,0.6)';
+  ctx.fillText('Blast shreds debris at ×5 score', cx, iy+110);
+
+  // Tap prompt
+  const pulse = 0.62 + Math.sin(frame * 0.08) * 0.38;
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 22px Arial';
+  ctx.fillStyle = '#87CEEB';
+  ctx.shadowColor = '#87CEEB'; ctx.shadowBlur = 18;
+  ctx.fillText('TAP TO START', cx, H*0.83);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+
+  ctx.restore();
+}
+
+// ── GAME OVER SCREEN ─────────────────────────────────────────────────────────
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,5,18,0.78)';
+  ctx.fillRect(0, 0, W, H);
+
+  const cx = W/2;
+  ctx.save();
+  ctx.textAlign = 'center';
+
+  ctx.font = 'bold 46px Arial';
+  ctx.fillStyle = '#FF5555';
+  ctx.shadowColor = '#ff0000'; ctx.shadowBlur = 28;
+  ctx.fillText('WIPEOUT', cx, H*0.34);
+  ctx.shadowBlur = 0;
+
+  ctx.font = 'bold 72px Arial';
+  ctx.fillStyle = '#ffffff';
+  ctx.shadowColor = `hsl(${hue+30},80%,70%)`; ctx.shadowBlur = 20;
+  ctx.fillText(Math.floor(score), cx, H*0.34 + 90);
+  ctx.shadowBlur = 0;
+
+  const s = Math.floor(score);
+  if (s >= best) {
+    ctx.font = 'bold 18px Arial';
+    ctx.fillStyle = '#FFD700';
+    ctx.shadowColor = '#FFD700'; ctx.shadowBlur = 14;
+    ctx.fillText('★ NEW BEST! ★', cx, H*0.34 + 128);
+    ctx.shadowBlur = 0;
+  } else {
+    ctx.font = '15px Arial';
+    ctx.fillStyle = 'rgba(180,215,255,0.65)';
+    ctx.fillText('BEST  ' + best, cx, H*0.34 + 128);
+  }
+
+  // Retry
+  const pulse = 0.58 + Math.sin(frame * 0.12) * 0.42;
+  ctx.globalAlpha = pulse;
+  ctx.font = 'bold 24px Arial';
+  ctx.fillStyle = '#87CEEB';
+  ctx.shadowColor = '#87CEEB'; ctx.shadowBlur = 18;
+  ctx.fillText('TAP TO RETRY', cx, H*0.73);
+  ctx.shadowBlur = 0;
+  ctx.globalAlpha = 1;
+
+  // Particles still visible via drawPlaying pass
+  // (drawGameOver runs after drawPlaying, overlay applied)
+
+  // Share hint
+  ctx.font = '12px Arial';
+  ctx.fillStyle = 'rgba(200,225,255,0.38)';
+  ctx.fillText('Can your friends beat your score?', cx, H*0.79);
+
+  ctx.restore();
+}
+
+// ── MAIN LOOP ────────────────────────────────────────────────────────────────
+initSnow();
+(function loop() {
+  update();
+  draw();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
